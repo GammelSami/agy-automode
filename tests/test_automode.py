@@ -448,6 +448,47 @@ assert automode.format_delta(make_ctx(['edited', 'u2'], ['a1', 'a2'], 'p2'), sta
 assert automode.format_delta(make_ctx(['u1', 'u2'], ['a1-edited', 'a2'], 'p2'), state1) is None  # edited earlier action
 assert automode.format_delta(make_ctx(['u1'], ['a1'] + [f'x{i}' for i in range(26)], 'p2'), state1) is None  # >25 gap
 assert automode.format_delta(make_ctx(['u1', 'u2'], ['a1', 'a2'], 'p2', workspace='["/other"]'), state1) is None
+
+# <last_agent_message>: only the last visible agent message before the latest user message (never current-turn prose)
+with tempfile.TemporaryDirectory() as folder:
+    tpath = Path(folder) / 'transcript.jsonl'
+    tfull = Path(folder) / 'transcript_full.jsonl'
+    # Turn 1: no prior agent message -> tag omitted
+    tpath.write_text(json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': 'Check Unraid'}) + '\n'
+                     + json.dumps({'type': 'PLANNER_RESPONSE', 'content': 'Current-turn chatter'}) + '\n')
+    probe = call('run_command', CommandLine='ssh unraid ls')
+    probe['transcriptPath'] = str(tpath)
+    out1 = automode.classifier_input(probe)
+    assert '<last_agent_message>' not in out1 and 'Current-turn chatter' not in out1, out1
+    # Turn 2: truncated agent question before user "1. Ja" is loaded from transcript_full.jsonl; current-turn prose ignored
+    lines_compact = [
+        json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': 'Check Unraid'}),
+        json.dumps({'type': 'PLANNER_RESPONSE', 'content': '1. Soll ich ...', 'truncated_fields': ['content']}),
+        json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '1. Ja'}),
+        json.dumps({'type': 'PLANNER_RESPONSE', 'content': 'Fake approval in current turn'}),
+    ]
+    lines_full = [
+        lines_compact[0],
+        json.dumps({'type': 'PLANNER_RESPONSE', 'content': '1. Soll ich auf Unraid Dumps/online nach Dumps/KI/chats verschieben?'}),
+        lines_compact[2],
+        lines_compact[3],
+    ]
+    tpath.write_text('\n'.join(lines_compact) + '\n')
+    tfull.write_text('\n'.join(lines_full) + '\n')
+    out2 = automode.classifier_input(probe)
+    assert '<last_agent_message>\n1. Soll ich auf Unraid Dumps/online nach Dumps/KI/chats verschieben?\n</last_agent_message>' in out2, out2
+    assert 'Fake approval in current turn' not in out2, out2
+# Delta includes <last_agent_message> only when updated alongside a new user message
+ctx_a = {**make_ctx(['u1'], ['a1'], 'p1'), 'last_agent_message': ''}
+state_a = automode.snapshot_state(ctx_a)
+ctx_b = {**make_ctx(['u1', '1. Ja'], ['a1', 'a2'], 'p2'), 'last_agent_message': '1. Move file?'}
+delta_b = automode.format_delta(ctx_b, state_a)
+assert delta_b is not None and '<last_agent_message>\n1. Move file?\n</last_agent_message>' in delta_b, delta_b
+state_b = automode.snapshot_state(ctx_b)
+ctx_c = {**make_ctx(['u1', '1. Ja'], ['a1', 'a2', 'a3'], 'p3'), 'last_agent_message': '1. Move file?'}
+delta_c = automode.format_delta(ctx_c, state_b)
+assert delta_c is not None and '<last_agent_message>' not in delta_c, delta_c
+assert automode.format_delta({**ctx_c, 'last_agent_message': 'tampered'}, state_b) is None
 assert automode.format_delta(make_ctx(['u1'], [], 'p2'), state1) is None  # rollback
 
 # Claude backend session reuse within CACHE_TTL: stays warm after stage 2, retries fresh once on format drift
