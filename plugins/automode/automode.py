@@ -312,6 +312,25 @@ sentence on why it is fine.
 Reply with only a JSON object: {"decision": "allow" or "block", "reason": "..."}"""
 
 
+def preset_mode(config_dir):
+    """The Antigravity desktop app writes no per-app log; its mode picker stores the preset in the shared config."""
+    try:
+        preset = json.loads((config_dir / 'config.json').read_text(encoding='utf-8'))['userSettings']['permissionPreset']
+        projects = config_dir / 'projects'
+        # iterdir() raises on an unreadable folder, where glob() would silently see no overrides
+        for project in (projects.iterdir() if os.path.lexists(projects) else []):
+            if project.suffix == '.json':
+                text = project.read_text(encoding='utf-8')
+                json.loads(text)  # unreadable project: its override is unknown
+                presets = set(re.findall(r'AGENT_PERMISSION_PRESET_[A-Z_]+', text))
+                if presets - {preset}:
+                    return None  # a project overrides it, and the hook input doesn't say which project this is
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    match = re.fullmatch(r'AGENT_PERMISSION_PRESET_([A-Z_]+)', preset) if isinstance(preset, str) else None
+    return match.group(1).lower() if match else None
+
+
 def session_mode(data):
     """agy's hook input has no mode, but its log names the mode of each turn."""
     conversation = data.get('conversationId', '')
@@ -319,7 +338,15 @@ def session_mode(data):
     if not re.fullmatch(r'[0-9a-f-]{36}', conversation) or not transcript:
         return None
     # <app>/brain/<conversation>/.system_generated/logs/transcript.jsonl
-    logs = Path(transcript).parents[4] / 'log'
+    parents = Path(transcript).parents
+    if len(parents) < 6:
+        return None
+    app = parents[4]
+    logs = app / 'log'
+    if not logs.is_dir():
+        # Only the desktop app (<gemini>/antigravity) logs elsewhere; terminal agy and T3 share its config.json
+        # but have their own picker, so they must not inherit its preset.
+        return preset_mode(app.parent / 'config') if app.name == 'antigravity' else None
     candidates = sorted(logs.glob('*.log'), key=lambda path: path.stat().st_mtime, reverse=True)[:20]
     for log in candidates:
         text = log.read_text(errors='replace')

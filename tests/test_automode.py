@@ -85,6 +85,42 @@ with tempfile.TemporaryDirectory() as app:
     os.utime(log, (1, 1))
     assert automode.session_mode(data) == 'auto'
 
+# Desktop app: no <app>/log, so the mode comes from the preset in the shared <gemini>/config/config.json
+with tempfile.TemporaryDirectory() as gemini:
+    conversation = '4c8b2960-e3bd-4cd5-be5f-2691f622ebdd'
+    transcript = Path(gemini) / f'antigravity/brain/{conversation}/.system_generated/logs/transcript_full.jsonl'
+    transcript.parent.mkdir(parents=True)
+    data = {'conversationId': conversation, 'transcriptPath': str(transcript)}
+    assert automode.session_mode(data) is None  # no config
+    config = Path(gemini) / 'config/config.json'
+    config.parent.mkdir()
+    for preset, mode in [('AGENT_PERMISSION_PRESET_AUTO', 'auto'), ('AGENT_PERMISSION_PRESET_DEFAULT', 'default'),
+                         ('AGENT_PERMISSION_PRESET_TURBO', 'turbo'), ('bogus', None)]:
+        config.write_text(json.dumps({'userSettings': {'permissionPreset': preset}}))
+        assert automode.session_mode(data) == mode, preset
+    config.write_text(json.dumps({'userSettings': {'permissionPreset': 'AGENT_PERMISSION_PRESET_AUTO'}}))
+    (config.parent / 'projects').mkdir()
+    project = config.parent / 'projects/p.json'
+    project.write_text(json.dumps({'id': 'p', 'permissionPreset': 'AGENT_PERMISSION_PRESET_AUTO'}))
+    assert automode.session_mode(data) == 'auto'
+    project.write_text(json.dumps({'id': 'p'}))
+    assert automode.session_mode(data) == 'auto'
+    project.write_text(json.dumps({'id': 'p', 'permissionPreset': 'AGENT_PERMISSION_PRESET_DEFAULT'}))
+    assert automode.session_mode(data) is None  # cannot tell which project the conversation belongs to
+    project.write_text(json.dumps({'id': 'p', 'settings': {'permissionPreset': 'AGENT_PERMISSION_PRESET_TURBO'}}))
+    assert automode.session_mode(data) is None  # nested override counts too
+    project.write_text('{broken')
+    assert automode.session_mode(data) is None
+    project.unlink()
+    # Terminal agy and T3 share this config.json: a missing log folder there must not borrow the desktop preset
+    for app in ('antigravity-cli', 'antigravity-acp'):
+        other = Path(gemini) / f'{app}/brain/{conversation}/.system_generated/logs/transcript.jsonl'
+        other.parent.mkdir(parents=True)
+        assert automode.session_mode({'conversationId': conversation, 'transcriptPath': str(other)}) is None, app
+    assert automode.session_mode({'conversationId': conversation, 'transcriptPath': '/a/b/t.jsonl'}) is None
+    config.write_text('{broken')
+    assert automode.session_mode(data) is None
+
 # T3 Code prepends long <t3_code_instructions> after restarts; stripping it keeps <user_request> inside clip()
 wrapped = '<t3_code_instructions>' + ('x' * 5000) + '</t3_code_instructions>\n\n<user_request>push now</user_request><runtime_info>r</runtime_info>'
 assert automode.clean_user_message(wrapped) == 'push now'
