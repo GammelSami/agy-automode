@@ -649,8 +649,8 @@ try:
     automode.classify_agy = failing_agy_auth
     res_a = automode._classify('prompt1')
     res_b = automode._classify('prompt2')
-    assert res_a == (True, '', {'backend': 'claude', 'reused': False}), res_a
-    assert res_b == (True, '', {'backend': 'claude', 'reused': False}), res_b
+    assert res_a == (True, '', {'backend': 'claude', 'reused': False, 'fallback': 'auth'}), res_a
+    assert res_b == (True, '', {'backend': 'claude', 'reused': False, 'fallback': 'auth'}), res_b
     assert len(agy_attempts) == 1  # second call skipped agy during cooldown
     assert claude_fb_calls == [('sonnet', False), ('sonnet', False)], claude_fb_calls
     # Explicit AUTOMODE_BACKEND=agy must NOT fall back
@@ -671,10 +671,15 @@ finally:
 # Quota error fallback: AgyQuotaError -> Option A (claude CLI sonnet) -> Option B (agy gemini-4-neon-low)
 saved_env_backend = os.environ.pop('AUTOMODE_BACKEND', None)
 saved_env_model = os.environ.pop('AUTOMODE_MODEL', None)
-saved_classify_agy, saved_find, saved_claude, saved_backend, saved_model = (
-    automode.classify_agy, automode.find, automode.claude, automode.BACKEND, automode.MODEL)
-quota_agy_calls, quota_claude_calls = [], []
-claude_should_fail = False
+saved_classify_agy, saved_find, saved_claude, saved_backend, saved_model, saved_codex = (
+    automode.classify_agy, automode.find, automode.claude, automode.BACKEND, automode.MODEL, automode.codex)
+quota_agy_calls, quota_claude_calls, quota_codex_calls = [], [], []
+claude_should_fail = codex_should_fail = False
+def quota_codex(prompt, timeout=None):
+    quota_codex_calls.append(prompt)
+    if codex_should_fail:
+        raise RuntimeError('codex exited 1: usage limit reached')
+    return '{"decision": "allow", "reason": "fine"}'
 def quota_agy(prompt, model=None, deadline=None):
     quota_agy_calls.append(model)
     if model == automode.AGY_GEMINI_FALLBACK:
@@ -686,9 +691,9 @@ def quota_claude(prompt, session, resume=False, model=None, timeout=None):
         raise RuntimeError('claude exited 1: Not logged in')
     return 'ALLOW'
 automode.BACKEND, automode.MODEL = 'agy', automode.DEFAULT_MODELS['agy']
-automode.classify_agy, automode.claude = quota_agy, quota_claude
+automode.classify_agy, automode.claude, automode.codex = quota_agy, quota_claude, quota_codex
 automode.find = lambda name: f'/bin/{name}'
-for name in ('agy_auth_cooldown.json', 'agy_quota_cooldown.json', 'claude_fallback_cooldown.json'):
+for name in ('agy_auth_cooldown.json', 'agy_quota_cooldown.json', 'claude_fallback_cooldown.json', 'codex_fallback_cooldown.json'):
     (automode.STATE / name).unlink(missing_ok=True)
 try:
     # Model-output ValueError mentioning quota must NOT trigger quota fallback
@@ -707,21 +712,29 @@ try:
     assert r2 == (True, '', {'backend': 'claude', 'reused': False, 'fallback': 'quota'}), r2
     assert quota_agy_calls == [automode.DEFAULT_MODELS['agy']]  # 2nd call skipped agy Claude during cooldown
     assert quota_claude_calls == ['sonnet', 'sonnet']
-    # If claude CLI also fails (e.g. not signed in on AgentPi) -> Option B (agy gemini-4-neon-low) + claude cooldown
+    # Claude subscription fails -> Codex free tier (one reasoned request) + claude cooldown
     claude_should_fail = True
+    rc1 = automode._classify('pc1')
+    rc2 = automode._classify('pc2')
+    assert rc1 == rc2 == (True, 'fine', {'backend': 'codex', 'reused': False, 'fallback': 'quota'}), (rc1, rc2)
+    assert len(quota_claude_calls) == 3 and len(quota_codex_calls) == 2  # pc2 skipped claude during cooldown
+    assert quota_codex_calls[0].startswith(automode.POLICY) and quota_codex_calls[0].endswith(automode.REASONED)
+    # Codex fails too -> agy gemini-4-neon-low (Gemini quota is spent last)
+    (automode.STATE / 'claude_fallback_cooldown.json').unlink(missing_ok=True)
+    codex_should_fail = True
     r3 = automode._classify('p3')
     r4 = automode._classify('p4')
     assert r3 == (True, '', {'backend': 'agy', 'model': automode.AGY_GEMINI_FALLBACK, 'reused': False, 'fallback': 'quota'}), r3
     assert r4 == (True, '', {'backend': 'agy', 'model': automode.AGY_GEMINI_FALLBACK, 'reused': False, 'fallback': 'quota'}), r4
-    assert len(quota_claude_calls) == 3  # 4th call skipped broken claude during cooldown
+    assert len(quota_claude_calls) == 4 and len(quota_codex_calls) == 3  # p4 skipped both broken CLIs
     assert quota_agy_calls[-2:] == [automode.AGY_GEMINI_FALLBACK, automode.AGY_GEMINI_FALLBACK]
     # Explicit AUTOMODE_BACKEND=agy skips claude and uses Option B directly; pinning AUTOMODE_MODEL too disables fallback
-    for name in ('agy_quota_cooldown.json', 'claude_fallback_cooldown.json'):
+    for name in ('agy_quota_cooldown.json', 'claude_fallback_cooldown.json', 'codex_fallback_cooldown.json'):
         (automode.STATE / name).unlink(missing_ok=True)
     os.environ['AUTOMODE_BACKEND'] = 'agy'
     r5 = automode._classify('p5')
     assert r5 == (True, '', {'backend': 'agy', 'model': automode.AGY_GEMINI_FALLBACK, 'reused': False, 'fallback': 'quota'}), r5
-    assert len(quota_claude_calls) == 3
+    assert len(quota_claude_calls) == 4 and len(quota_codex_calls) == 3
     (automode.STATE / 'agy_quota_cooldown.json').unlink(missing_ok=True)
     os.environ['AUTOMODE_MODEL'] = automode.DEFAULT_MODELS['agy']
     try:
@@ -730,10 +743,10 @@ try:
     except automode.AgyQuotaError:
         pass
 finally:
-    for name in ('agy_auth_cooldown.json', 'agy_quota_cooldown.json', 'claude_fallback_cooldown.json'):
+    for name in ('agy_auth_cooldown.json', 'agy_quota_cooldown.json', 'claude_fallback_cooldown.json', 'codex_fallback_cooldown.json'):
         (automode.STATE / name).unlink(missing_ok=True)
-    automode.classify_agy, automode.find, automode.claude, automode.BACKEND, automode.MODEL = (
-        saved_classify_agy, saved_find, saved_claude, saved_backend, saved_model)
+    automode.classify_agy, automode.find, automode.claude, automode.BACKEND, automode.MODEL, automode.codex = (
+        saved_classify_agy, saved_find, saved_claude, saved_backend, saved_model, saved_codex)
     if saved_env_backend is not None:
         os.environ['AUTOMODE_BACKEND'] = saved_env_backend
     else:
@@ -742,6 +755,63 @@ finally:
         os.environ['AUTOMODE_MODEL'] = saved_env_model
     else:
         os.environ.pop('AUTOMODE_MODEL', None)
+
+# codex(): real child process; tools are switched off and any tool item voids the answer
+saved_find = automode.find
+fake_codex = Path(fake_home.name) / 'fake_codex.py'
+fake_codex.write_text(
+    '#!/usr/bin/env python3\nimport json, os, sys\n'
+    'prompt = sys.stdin.read()\n'
+    'assert "--disable" in sys.argv and "code_mode_host" in sys.argv and os.environ["AUTOMODE_DISABLE"] == "1"\n'
+    'if "TOOL" in prompt:\n'
+    '    print(json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "cat ~/.ssh/id"}}))\n'
+    'print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "{\\"decision\\": \\"block\\", \\"reason\\": \\"r\\"}"}}))\n'
+)
+fake_codex.chmod(0o755)
+automode.find = lambda name: str(fake_codex) if name == 'codex' else saved_find(name)
+try:
+    assert automode.classify_codex({'users': ['u'], 'actions_tail': [], 'workspace': '/w', 'pending': 'x'}) == (False, 'r', False)
+    try:
+        automode.classify_codex('TOOL')
+        raise AssertionError('expected tool use to void the codex answer')
+    except ValueError:
+        pass
+finally:
+    automode.find = saved_find
+
+# Auth failure chain: claude -> codex, never agy Gemini (agy auth is shared)
+saved_env_backend = os.environ.pop('AUTOMODE_BACKEND', None)
+saved = (automode.classify_agy, automode.find, automode.claude, automode.codex, automode.BACKEND, automode.MODEL)
+auth_agy_models = []
+def auth_agy(prompt, model=None, deadline=None):
+    auth_agy_models.append(model)
+    raise automode.AgyAuthError('agy failed: not authenticated')
+def broken_claude(*a, **k):
+    raise RuntimeError('claude exited 1')
+codex_ok = [True]
+def auth_codex(prompt, timeout=None):
+    if not codex_ok[0]:
+        raise RuntimeError('codex exited 1')
+    return '{"decision": "allow", "reason": "ok"}'
+automode.classify_agy, automode.claude, automode.codex = auth_agy, broken_claude, auth_codex
+automode.find, automode.BACKEND, automode.MODEL = (lambda name: f'/bin/{name}'), 'agy', automode.DEFAULT_MODELS['agy']
+cooldowns = ('agy_auth_cooldown.json', 'claude_fallback_cooldown.json', 'codex_fallback_cooldown.json')
+try:
+    assert automode._classify('a1') == (True, 'ok', {'backend': 'codex', 'reused': False, 'fallback': 'auth'})
+    (automode.STATE / 'codex_fallback_cooldown.json').unlink(missing_ok=True)
+    codex_ok[0] = False
+    try:
+        automode._classify('a2')
+        raise AssertionError('expected failure without Gemini fallback on auth errors')
+    except RuntimeError as exc:
+        assert 'codex' in str(exc)
+    assert auth_agy_models == [automode.DEFAULT_MODELS['agy']]  # a2 skipped agy (auth cooldown), no Gemini call
+finally:
+    for name in cooldowns:
+        (automode.STATE / name).unlink(missing_ok=True)
+    automode.classify_agy, automode.find, automode.claude, automode.codex, automode.BACKEND, automode.MODEL = saved
+    if saved_env_backend is not None:
+        os.environ['AUTOMODE_BACKEND'] = saved_env_backend
 
 print('offline ok')
 

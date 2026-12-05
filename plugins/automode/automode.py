@@ -9,7 +9,8 @@ it sees the user's messages, the agent's tool calls, and (as untrusted context o
 before the latest user message — never tool output or current-turn prose. A fast one-word pass decides; only a BLOCK gets a second, reasoned pass.
 By default the classifier runs Claude Sonnet 5.5 through `agy` itself (using your Antigravity
 quota in one persistent `stream-json` process), or through an external `claude -p` CLI
-(`AUTOMODE_BACKEND=claude`).
+(`AUTOMODE_BACKEND=claude`). When agy's Claude quota runs out: Claude subscription, then Codex free tier,
+then agy Gemini last (the agent itself runs on Gemini quota).
 
 Printing nothing means "no opinion": agy then applies its normal policy (and T3 asks the human).
 Every failure ends that way, so a broken classifier never approves anything; when agy allows
@@ -48,6 +49,7 @@ def default_backend():
 
 DEFAULT_MODELS = {'agy': 'claude-sonnet-5-5-low', 'claude': 'sonnet'}
 AGY_GEMINI_FALLBACK = 'gemini-4-neon-low'
+CODEX_MODEL = 'gpt-6-luna'  # in the ChatGPT free tier; last stop before spending Gemini quota
 BACKEND = os.environ.get('AUTOMODE_BACKEND') or default_backend()
 MODEL = os.environ.get('AUTOMODE_MODEL') or DEFAULT_MODELS.get(BACKEND, '')
 STATE = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'agy-automode'
@@ -57,7 +59,7 @@ CACHE_TTL = 270  # stay within Anthropic's 5-minute prompt cache window
 MAX_SESSION_TURNS = 100  # safety ceiling for sliding-TTL marathon runs; normal sessions ride the full cache window
 AGY_AUTH_COOLDOWN = 300
 AGY_QUOTA_COOLDOWN = 900
-CLAUDE_FALLBACK_COOLDOWN = 300
+FALLBACK_COOLDOWN = 300
 PARENT_AGY_ENV = ('AGY_ACP_FORCE_FILE_STORAGE', 'GEMINI_HOME')
 AUTH_ERROR_RE = re.compile(r'auth(?:entication)?\s+failed|not\s+authenticated|unauthenticated|sign\s+in|oauth|login\s+required', re.I)
 QUOTA_ERROR_RE = re.compile(r'quota\s+reached|third-party\s+quota|rate\s+limit|too\s+many\s+requests|limit\s+reached|resets\s+in\s+\d+[hms]', re.I)
@@ -656,6 +658,54 @@ def claude(prompt, session, resume=False, model=None, timeout=None):
 
 
 _DEFAULT_CLAUDE = claude
+
+VERDICT_SCHEMA = {'type': 'object', 'additionalProperties': False, 'required': ['decision', 'reason'],
+                  'properties': {'decision': {'type': 'string', 'enum': ['allow', 'block']}, 'reason': {'type': 'string'}}}
+# `-s read-only` still lets codex run shell commands and read any file (secrets included), so the exec tools are
+# switched off; any tool item that still shows up voids the answer, since its reason could carry what was read.
+CODEX_NO_TOOLS = ['--disable', 'code_mode_host', '--disable', 'shell_tool', '--disable', 'unified_exec',
+                  '-c', 'web_search="disabled"']
+CODEX_TEXT_ITEMS = {'agent_message', 'reasoning', 'error'}  # 'error' = notice that code mode is off
+
+
+def codex(prompt, timeout=None):
+    """One-shot `codex exec` (ChatGPT login) without tools, nothing persisted. Returns the final message."""
+    with tempfile.TemporaryDirectory(prefix='agy-automode-codex-') as tmp:
+        schema = Path(tmp) / 'schema.json'
+        schema.write_text(json.dumps(VERDICT_SCHEMA))
+        command = [find('codex') or 'codex', 'exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules',
+                   '--skip-git-repo-check', '-s', 'read-only', '-C', tmp, '-m', CODEX_MODEL,
+                   '-c', 'model_reasoning_effort="low"', *CODEX_NO_TOOLS, '--output-schema', str(schema), '-']
+        env = {k: v for k, v in os.environ.items() if k not in ('OPENAI_API_KEY', 'CODEX_API_KEY')}  # free tier only
+        # Own process group: `codex` is a node wrapper, and killing only node would orphan the native binary.
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, cwd=tmp, env={**env, 'AUTOMODE_DISABLE': '1'}, start_new_session=True)
+        try:
+            stdout, stderr = proc.communicate(prompt, timeout=timeout or TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            raise
+    if proc.returncode != 0:
+        raise RuntimeError(f'codex exited {proc.returncode}: {stderr[-300:]}')
+    answer = None
+    for line in stdout.splitlines():
+        event = json.loads(line) if line.startswith('{') else {}
+        item = event.get('item') or {}
+        if event.get('type') == 'item.completed' and item.get('type') not in CODEX_TEXT_ITEMS:
+            raise ValueError(f"codex used a tool ({item.get('type')}); answer discarded")
+        if event.get('type') == 'item.completed' and item.get('type') == 'agent_message':
+            answer = item.get('text')
+    if not answer:
+        raise RuntimeError(f'codex returned no answer: {stderr[-300:]}')
+    return answer
+
+
+def classify_codex(prompt_or_ctx, deadline=None):
+    """Single reasoned pass (one request instead of two, to spare the free tier). Returns (allowed, reason, reused)."""
+    prompt = prompt_or_ctx if isinstance(prompt_or_ctx, str) else format_full(prompt_or_ctx)
+    decision = verdict(codex(POLICY + '\n\n' + prompt + REASONED, timeout=budget_left(deadline, TIMEOUT)))
+    return decision['decision'] == 'allow', decision['reason'] or 'no reason given', False
 
 
 def forget(session):
@@ -1256,19 +1306,24 @@ def mark_agy_quota_failed():
         pass
 
 
-def claude_fallback_in_cooldown():
-    path = STATE / 'claude_fallback_cooldown.json'
+def codex_dir_stamp():
+    auth = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'auth.json'
+    return [int(auth.stat().st_mtime) if auth.exists() else 0]
+
+
+def fallback_in_cooldown(name, stamp):
+    """True while a recently failed fallback CLI should be skipped; a fresh sign-in (changed stamp) ends it early."""
     try:
-        info = json.loads(path.read_text())
-        return time.time() < float(info.get('until', 0)) and info.get('stamp') == claude_dir_stamp()
+        info = json.loads((STATE / f'{name}_fallback_cooldown.json').read_text())
+        return time.time() < float(info.get('until', 0)) and info.get('stamp') == stamp()
     except Exception:
         return False
 
 
-def mark_claude_fallback_failed():
+def mark_fallback_failed(name, stamp):
     try:
-        write_private_json(STATE / 'claude_fallback_cooldown.json',
-                           {'until': time.time() + CLAUDE_FALLBACK_COOLDOWN, 'stamp': claude_dir_stamp()})
+        write_private_json(STATE / f'{name}_fallback_cooldown.json',
+                           {'until': time.time() + FALLBACK_COOLDOWN, 'stamp': stamp()})
     except Exception:
         pass
 
@@ -1288,54 +1343,64 @@ def _classify_agy_with_model(prompt_or_ctx, conversation_id, model, deadline):
     return allowed, reason, False
 
 
-def _classify_quota_fallback(prompt_or_ctx, conversation_id, deadline, can_claude, can_gemini):
-    """When agy hits third-party quota: prefer external `claude` CLI (Option A), fall back to agy Gemini (Option B)."""
+def _classify_fallback(prompt_or_ctx, conversation_id, deadline, kind, can_claude, can_codex, can_gemini):
+    """agy Claude unusable (quota or auth): Claude subscription, then Codex free tier, then agy Gemini last,
+    because Gemini quota is what the agent itself runs on. Gemini only helps on quota: agy auth is shared."""
+    chain = []
+    if can_claude:
+        chain.append(('claude', claude_dir_stamp, lambda: classify_claude(
+            prompt_or_ctx, conversation_id, model=DEFAULT_MODELS['claude'], deadline=deadline)))
+    if can_codex:
+        chain.append(('codex', codex_dir_stamp, lambda: classify_codex(prompt_or_ctx, deadline=deadline)))
+    if can_gemini and kind == 'quota':
+        chain.append(('agy', None, lambda: _classify_agy_with_model(
+            prompt_or_ctx, conversation_id, AGY_GEMINI_FALLBACK, deadline)))
     last_exc = None
-    if can_claude and not claude_fallback_in_cooldown():
+    for i, (name, stamp, run) in enumerate(chain):
+        if stamp and fallback_in_cooldown(name, stamp):
+            continue
+        if last_exc is not None and deadline is not None and deadline - time.monotonic() <= 8.0:
+            break
         try:
-            allowed, reason, reused = classify_claude(prompt_or_ctx, conversation_id,
-                                                      model=DEFAULT_MODELS['claude'], deadline=deadline)
-            return allowed, reason, {'backend': 'claude', 'reused': reused, 'fallback': 'quota'}
+            allowed, reason, reused = run()
         except Exception as exc:
             last_exc = exc
-            if not isinstance(exc, ValueError):
-                mark_claude_fallback_failed()
-            if not can_gemini or (deadline is not None and (deadline - time.monotonic()) <= 8.0):
+            if stamp and not isinstance(exc, ValueError):
+                mark_fallback_failed(name, stamp)
+            if i == len(chain) - 1:
                 raise
-    if can_gemini:
-        allowed, reason, reused = _classify_agy_with_model(prompt_or_ctx, conversation_id, AGY_GEMINI_FALLBACK, deadline)
-        return allowed, reason, {'backend': 'agy', 'model': AGY_GEMINI_FALLBACK, 'reused': reused, 'fallback': 'quota'}
+            continue
+        meta = {'backend': name, 'reused': reused, 'fallback': kind}
+        if name == 'agy':
+            meta['model'] = AGY_GEMINI_FALLBACK
+        return allowed, reason, meta
     if last_exc is not None:
         raise last_exc
-    raise AgyQuotaError('agy quota reached and no fallback available')
+    raise (AgyQuotaError if kind == 'quota' else AgyAuthError)(f'agy {kind} failed and no fallback available')
 
 
 def _classify(prompt_or_ctx, conversation_id=None, deadline=None):
     """Returns (allowed, reason, meta_dict)."""
-    can_claude_fallback = not os.environ.get('AUTOMODE_BACKEND') and BACKEND == 'agy' and bool(find('claude'))
-    can_gemini_fallback = BACKEND == 'agy' and not os.environ.get('AUTOMODE_MODEL') and MODEL != AGY_GEMINI_FALLBACK
-    can_quota_fallback = can_claude_fallback or can_gemini_fallback
+    auto = BACKEND == 'agy' and not os.environ.get('AUTOMODE_BACKEND')
+    can_claude = auto and bool(find('claude'))
+    can_codex = auto and bool(find('codex'))
+    can_gemini = BACKEND == 'agy' and not os.environ.get('AUTOMODE_MODEL') and MODEL != AGY_GEMINI_FALLBACK
+    can = (can_claude, can_codex, can_gemini)
     if BACKEND == 'agy':
-        if can_claude_fallback and agy_in_auth_cooldown():
-            allowed, reason, reused = classify_claude(prompt_or_ctx, conversation_id,
-                                                      model=DEFAULT_MODELS['claude'], deadline=deadline)
-            return allowed, reason, {'backend': 'claude', 'reused': reused}
-        if can_quota_fallback and agy_in_quota_cooldown():
-            return _classify_quota_fallback(prompt_or_ctx, conversation_id, deadline,
-                                            can_claude_fallback, can_gemini_fallback)
+        if (can_claude or can_codex) and agy_in_auth_cooldown():
+            return _classify_fallback(prompt_or_ctx, conversation_id, deadline, 'auth', *can)
+        if any(can) and agy_in_quota_cooldown():
+            return _classify_fallback(prompt_or_ctx, conversation_id, deadline, 'quota', *can)
         try:
             allowed, reason, reused = _classify_agy_with_model(prompt_or_ctx, conversation_id, MODEL, deadline)
             return allowed, reason, {'backend': 'agy', 'reused': reused}
         except Exception as exc:
-            if can_claude_fallback and is_auth_error(exc):
+            if (can_claude or can_codex) and is_auth_error(exc):
                 mark_agy_auth_failed()
-                allowed, reason, reused = classify_claude(prompt_or_ctx, conversation_id,
-                                                          model=DEFAULT_MODELS['claude'], deadline=deadline)
-                return allowed, reason, {'backend': 'claude', 'reused': reused}
-            if can_quota_fallback and is_quota_error(exc):
+                return _classify_fallback(prompt_or_ctx, conversation_id, deadline, 'auth', *can)
+            if any(can) and is_quota_error(exc):
                 mark_agy_quota_failed()
-                return _classify_quota_fallback(prompt_or_ctx, conversation_id, deadline,
-                                                can_claude_fallback, can_gemini_fallback)
+                return _classify_fallback(prompt_or_ctx, conversation_id, deadline, 'quota', *can)
             raise
     allowed, reason, reused = classify_claude(prompt_or_ctx, conversation_id, deadline=deadline)
     return allowed, reason, {'backend': 'claude', 'reused': reused}
