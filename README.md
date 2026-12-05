@@ -16,6 +16,7 @@
 | Reads & workspace edits without prompts | ✅ | ✅ | ✅ |
 | Judges commands from your messages | ✅ *(Sonnet 5 / server)* | ❌ *(fixed command list)* | ✅ *(Claude Sonnet 5.5 via `agy` or `claude`)* |
 | Blind to tool outputs & current-turn agent prose | ✅ | ❌ *(sees full trajectory)* | ✅ *(last agent msg before user reply only as untrusted context)* |
+| Invoked skill (`$done`, `/done`) counts as your words | ✅ *(skill text is injected as user message)* | ❌ | ✅ *(read from `~/.agents/skills` or `~/.gemini/config/skills`, never from the workspace)* |
 | Two-stage check (fast → reasoned) | ✅ | ✅ | ✅ *(~3.7 s → ~6.3 s)* |
 | Approves safe MCP & unknown commands | ✅ | ❌ *(prompts by default)* | ⚠️ *(yes, stays in sandbox)* |
 | On denial: reason to agent instead of popup | ✅ | ❌ *(popup or turn abort)* | ✅ |
